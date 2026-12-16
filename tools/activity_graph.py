@@ -9,7 +9,7 @@ environment variable. The module uses the standard library only.
 from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
 from json import dumps, loads
 from math import ceil
@@ -316,11 +316,15 @@ class ActivityChart:
     def svg(self) -> str:
         """The chart as an SVG document."""
         elements = [
-            f'<svg xmlns="http://www.w3.org/2000/svg"'
-            f' viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}"'
-            f' height="{HEIGHT}" role="img" aria-label="{TITLE}">',
-            f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
-            f' font-family="{FONT}" font-size="15">{TITLE}</text>',
+            (
+                f'<svg xmlns="http://www.w3.org/2000/svg"'
+                f' viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}"'
+                f' height="{HEIGHT}" role="img" aria-label="{TITLE}">'
+            ),
+            (
+                f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="15">{TITLE}</text>'
+            ),
             *self._gridlines(),
             self._total_fill(),
             *self._type_series(),
@@ -363,10 +367,12 @@ class ActivityChart:
                 [
                     f'<g aria-label="{label}">',
                     f'<desc>{days}</desc>',
-                    f'<polyline points="{self._track(points)}" fill="none"'
-                    f' stroke="{color}" stroke-width="1.5"'
-                    f' stroke-dasharray="{dash}" stroke-linecap="round"'
-                    f' stroke-linejoin="round"/>',
+                    (
+                        f'<polyline points="{self._track(points)}" fill="none"'
+                        f' stroke="{color}" stroke-width="1.5"'
+                        f' stroke-dasharray="{dash}" stroke-linecap="round"'
+                        f' stroke-linejoin="round"/>'
+                    ),
                     '</g>',
                 ]
             )
@@ -388,9 +394,11 @@ class ActivityChart:
         """Return the daily total line and its hover dots."""
         return [
             f'<g aria-label="{TOTAL_LABEL}">',
-            f'<polyline points="{self._track(self.points)}" fill="none"'
-            f' stroke="{TOTAL_COLOR}" stroke-width="2"'
-            f' stroke-linecap="round" stroke-linejoin="round"/>',
+            (
+                f'<polyline points="{self._track(self.points)}" fill="none"'
+                f' stroke="{TOTAL_COLOR}" stroke-width="2"'
+                f' stroke-linecap="round" stroke-linejoin="round"/>'
+            ),
             *self._markers(),
             '</g>',
         ]
@@ -447,7 +455,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    end = datetime.now(timezone.utc).date() - timedelta(days=1)
+    end = datetime.now(UTC).date() - timedelta(days=1)
     history = ContributionHistory(
         LOGINS,
         end - timedelta(days=WINDOW_DAYS - 1),

@@ -357,7 +357,7 @@ class ContributionCalendarTests(TestCase):
             with t.assertRaisesRegex(
                 RuntimeError, 'more commits than one page'
             ):
-                t.cc.series
+                _ = t.cc.series
 
 
 class ActivityChartTests(TestCase):
