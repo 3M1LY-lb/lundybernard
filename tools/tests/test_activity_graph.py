@@ -9,6 +9,7 @@ from tools.activity_graph import (
     ContributionHistory,
     Curve,
     Point,
+    _one_two_five,
     main,
 )
 
@@ -38,6 +39,13 @@ SERIES = {
     'Reviews': {'2026-08-31': 1, '2026-09-01': 0, '2026-09-02': 0},
     'Issues': {'2026-08-31': 0, '2026-09-01': 0, '2026-09-02': 0},
 }
+
+
+def _rounded(points):
+    return [
+        Point(point.x, round(point.y, 2), point.day, point.count)
+        for point in points
+    ]
 
 
 class MainTests(TestCase):
@@ -371,50 +379,125 @@ class ActivityChartTests(TestCase):
         )
 
     def test_ceiling(t) -> None:
-        with t.subTest('rounds up to a multiple of the gridline count'):
-            t.assertEqual(t.ac.ceiling, 8)
+        t.ac._grid_steps = (1, 2, 5)
+        ret = t.ac.ceiling
+        t.assertEqual(ret, 5)
 
-        with t.subTest('an exact multiple stands'):
-            t.ac = ActivityChart({'2026-08-31': 44}, SERIES)
+    @patch(f'{SRC}._one_two_five', autospec=True)
+    def test__grid_steps(t, one_two_five: Mock) -> None:
+        t.ac._largest = 6
+        one_two_five.return_value = iter((1, 2))
 
-            t.assertEqual(t.ac.ceiling, 44)
+        ret = t.ac._grid_steps
 
-        with t.subTest('no contributions'):
-            t.ac = ActivityChart({'2026-08-31': 0}, SERIES)
+        t.assertEqual(ret, (1, 2))
+        one_two_five.assert_called_once_with(6)
 
-            t.assertEqual(t.ac.ceiling, 4)
+    def test__largest(t) -> None:
+        with t.subTest('the daily total'):
+            ret = t.ac._largest
+            t.assertEqual(ret, 6)
 
         with t.subTest('a type above the daily total'):
-            t.ac = ActivityChart(
-                {'2026-08-31': 2},
-                {'Commits': {'2026-08-31': 9}},
-            )
+            t.ac.daily_counts = {'2026-08-31': 2}
+            t.ac.series = {'Commits': {'2026-08-31': 9}}
+            t.ac.__dict__.pop('_largest', None)
 
-            t.assertEqual(t.ac.ceiling, 12)
+            ret = t.ac._largest
+
+            t.assertEqual(ret, 9)
+
+        with t.subTest('no days'):
+            t.ac.daily_counts = {}
+            t.ac.series = {}
+            t.ac.__dict__.pop('_largest', None)
+
+            ret = t.ac._largest
+
+            t.assertEqual(ret, 0)
 
     def test_points(t) -> None:
+        t.ac.ceiling = 10
+
+        ret = t.ac.points
+
         t.assertEqual(
-            t.ac.points,
-            (
-                Point(44.0, 102.5, '2026-08-31', 6),
-                Point(462.0, 211.5, '2026-09-01', 2),
+            _rounded(ret),
+            [
+                Point(44.0, 89.09, '2026-08-31', 6),
+                Point(462.0, 166.12, '2026-09-01', 2),
                 Point(880.0, 266.0, '2026-09-02', 0),
-            ),
+            ],
         )
 
+    def test__y(t) -> None:
+        t.ac.ceiling = 10
+
+        with t.subTest('zero on the baseline'):
+            ret = t.ac._y(0)
+            t.assertEqual(ret, 266.0)
+
+        with t.subTest('the ceiling at the top'):
+            ret = t.ac._y(10)
+            t.assertEqual(ret, 48.0)
+
+        with t.subTest('a count between on the log scale'):
+            ret = t.ac._y(1)
+            t.assertAlmostEqual(ret, 202.98, places=2)
+
     def test_series_points(t) -> None:
+        t.ac.ceiling = 10
+
+        ret = t.ac.series_points
+
         t.assertEqual(
-            tuple(t.ac.series_points),
+            tuple(ret),
             ('Commits', 'Pull requests', 'Reviews', 'Issues'),
         )
         t.assertEqual(
-            t.ac.series_points['Commits'],
-            (
-                Point(44.0, 157.0, '2026-08-31', 4),
-                Point(462.0, 238.75, '2026-09-01', 1),
+            _rounded(ret['Commits']),
+            [
+                Point(44.0, 119.68, '2026-08-31', 4),
+                Point(462.0, 202.98, '2026-09-01', 1),
                 Point(880.0, 266.0, '2026-09-02', 0),
-            ),
+            ],
         )
+
+    def test__ticks(t) -> None:
+        with t.subTest('every 1-2-5 step up to the ceiling'):
+            t.ac._grid_steps = (1, 2, 5, 10)
+            t.ac.ceiling = 10
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 2, 5, 10))
+
+        with t.subTest('eight labels at most'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100)
+            t.ac.ceiling = 100
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 2, 5, 10, 20, 50, 100))
+
+        with t.subTest('powers of ten and the ceiling past eight labels'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100, 200)
+            t.ac.ceiling = 200
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 10, 100, 200))
+
+        with t.subTest('a power of ten as the ceiling'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
+            t.ac.ceiling = 1000
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 10, 100, 1000))
 
     def test_legend(t) -> None:
         t.assertEqual(
@@ -522,13 +605,19 @@ class ActivityChartTests(TestCase):
             t.assertIn('>Total 8</text>', svg)
             t.assertIn('>Pull requests 2</text>', svg)
 
-        with t.subTest('gridlines carry integer labels'):
+        with t.subTest('gridlines carry round counts on the log scale'):
+            t.ac.ceiling = 100
+            t.ac._ticks = (0, 20, 100)
+            t.ac.__dict__.pop('svg', None)
+            curve.side_effect = None
+
             svg = t.ac.svg
 
             t.assertIn('<line x1="44" y1="266.0" x2="880" y2="266.0"', svg)
-            t.assertIn('>0</text>', svg)
-            t.assertIn('>6</text>', svg)
-            t.assertIn('>8</text>', svg)
+            t.assertIn('<line x1="44" y1="122.2" x2="880" y2="122.2"', svg)
+            t.assertIn('<line x1="44" y1="48.0" x2="880" y2="48.0"', svg)
+            for label in ('0', '20', '100'):
+                t.assertIn(f'>{label}</text>', svg)
 
         with t.subTest('one day label in five'):
             curve.side_effect = None
@@ -626,3 +715,23 @@ class CurveTests(TestCase):
         with t.subTest('a falling run keeps its sign'):
             ret = t.curve._tangent(-11.0, -1.0)
             t.assertEqual(ret, -3.0)
+
+
+class OneTwoFiveTests(TestCase):
+    """Unit tests for tools.activity_graph._one_two_five."""
+
+    def test_rounds_up_to_a_step(t) -> None:
+        ret = tuple(_one_two_five(6))
+        t.assertEqual(ret, (1, 2, 5, 10))
+
+    def test_stops_at_a_step(t) -> None:
+        ret = tuple(_one_two_five(50))
+        t.assertEqual(ret, (1, 2, 5, 10, 20, 50))
+
+    def test_crosses_a_power_of_ten(t) -> None:
+        ret = tuple(_one_two_five(101))
+        t.assertEqual(ret, (1, 2, 5, 10, 20, 50, 100, 200))
+
+    def test_one_step_for_zero(t) -> None:
+        ret = tuple(_one_two_five(0))
+        t.assertEqual(ret, (1,))

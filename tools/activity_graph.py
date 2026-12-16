@@ -8,12 +8,12 @@ environment variable. The module uses the standard library only.
 
 from argparse import ArgumentParser
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
 from itertools import pairwise
 from json import dumps, loads
-from math import ceil
+from math import log1p
 from os import getenv
 from pathlib import Path
 from typing import NamedTuple
@@ -74,7 +74,7 @@ PAD_LEFT = 44
 PAD_RIGHT = 20
 PAD_TOP = 48
 PAD_BOTTOM = 64
-GRID_LINES = 4
+GRID_LABELS = 8
 LABEL_EVERY = 5
 TITLE = 'Recent Contributions'
 TOTAL_LABEL = 'Total'
@@ -286,13 +286,22 @@ class ActivityChart:
     def ceiling(self) -> int:
         """Top of the y axis.
 
-        The value is a multiple of GRID_LINES. The value is never zero.
+        The value is the smallest 1-2-5 step at or above every count.
         """
+        return self._grid_steps[-1]
+
+    @cached_property
+    def _grid_steps(self) -> tuple[int, ...]:
+        """The 1-2-5 steps from one up to the ceiling."""
+        return tuple(_one_two_five(self._largest))
+
+    @cached_property
+    def _largest(self) -> int:
+        """Largest daily count of the total and of every type."""
         counts = list(self.daily_counts.values())
         for days in self.series.values():
             counts.extend(days.values())
-        top = max(counts, default=0)
-        return GRID_LINES * max(1, ceil(top / GRID_LINES))
+        return max(counts, default=0)
 
     @cached_property
     def points(self) -> tuple[Point, ...]:
@@ -306,12 +315,19 @@ class ActivityChart:
         return tuple(
             Point(
                 PAD_LEFT + PLOT_WIDTH * index / span,
-                PLOT_BOTTOM - PLOT_HEIGHT * count / self.ceiling,
+                self._y(count),
                 day,
                 count,
             )
             for index, (day, count) in enumerate(days)
         )
+
+    def _y(self, count: int) -> float:
+        """Return the chart y coordinate of a count on the log scale.
+
+        Zero sits on the baseline, and the ceiling on the top gridline.
+        """
+        return PLOT_BOTTOM - PLOT_HEIGHT * log1p(count) / log1p(self.ceiling)
 
     @cached_property
     def svg(self) -> str:
@@ -338,10 +354,9 @@ class ActivityChart:
 
     def _gridlines(self) -> list[str]:
         """Return the horizontal rules and their y axis labels."""
-        step = self.ceiling // GRID_LINES
         elements = []
-        for index in range(GRID_LINES + 1):
-            y = PLOT_BOTTOM - PLOT_HEIGHT * index / GRID_LINES
+        for tick in self._ticks:
+            y = self._y(tick)
             elements.append(
                 f'<line x1="{PAD_LEFT}" y1="{y:.1f}"'
                 f' x2="{WIDTH - PAD_RIGHT}" y2="{y:.1f}"'
@@ -350,9 +365,22 @@ class ActivityChart:
             elements.append(
                 f'<text x="{PAD_LEFT - 8}" y="{y + 4:.1f}" fill="{MUTED}"'
                 f' font-family="{FONT}" font-size="11"'
-                f' text-anchor="end">{step * index}</text>'
+                f' text-anchor="end">{tick}</text>'
             )
         return elements
+
+    @cached_property
+    def _ticks(self) -> tuple[int, ...]:
+        """Counts at the gridlines, from zero up to the ceiling.
+
+        When zero and the 1-2-5 steps give more than GRID_LABELS gridlines,
+        only zero, the powers of ten, and the ceiling keep one, so that the
+        labels do not crowd.
+        """
+        if 1 + len(self._grid_steps) <= GRID_LABELS:
+            return (0, *self._grid_steps)
+        # Every third 1-2-5 step is a power of ten.
+        return (0, *self._grid_steps[:-1:3], self.ceiling)
 
     def _type_series(self) -> list[str]:
         """Return one thin unfilled line per contribution type."""
@@ -446,6 +474,17 @@ class ActivityChart:
             for index, point in enumerate(self.points)
                 if index % LABEL_EVERY == 0 or index == last
         ]  # fmt: skip
+
+
+def _one_two_five(top: int) -> Iterator[int]:
+    """Yield 1, 2, 5, 10, 20, and so on, until a step reaches top."""
+    power = 1
+    while True:
+        for step in (power, 2 * power, 5 * power):
+            yield step
+            if step >= top:
+                return
+        power *= 10
 
 
 class Curve:
