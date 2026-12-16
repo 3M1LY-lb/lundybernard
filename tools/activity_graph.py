@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
+from itertools import pairwise
 from json import dumps, loads
 from math import ceil
 from os import getenv
@@ -353,22 +354,19 @@ class ActivityChart:
             )
         return elements
 
-    def _track(self, points: Sequence[Point]) -> str:
-        """Return the polyline coordinates of a series."""
-        return ' '.join(f'{point.x:.1f},{point.y:.1f}' for point in points)
-
     def _type_series(self) -> list[str]:
         """Return one thin unfilled line per contribution type."""
         elements = []
         for label, (color, dash) in SERIES_STYLE.items():
             points = self.series_points[label]
             days = '\n'.join(f'{point.day}: {point.count}' for point in points)
+            path = Curve(points).path
             elements.extend(
                 [
                     f'<g aria-label="{label}">',
                     f'<desc>{days}</desc>',
                     (
-                        f'<polyline points="{self._track(points)}" fill="none"'
+                        f'<path d="{path}" fill="none"'
                         f' stroke="{color}" stroke-width="1.5"'
                         f' stroke-dasharray="{dash}" stroke-linecap="round"'
                         f' stroke-linejoin="round"/>'
@@ -384,18 +382,23 @@ class ActivityChart:
         The chart paints this area before the type lines.
         """
         return (
-            f'<polygon points="{self.points[0].x:.1f},{PLOT_BOTTOM}'
-            f' {self._track(self.points)}'
-            f' {self.points[-1].x:.1f},{PLOT_BOTTOM}"'
+            f'<path d="{self._total_path}'
+            f' L{self.points[-1].x:.1f},{PLOT_BOTTOM}'
+            f' L{self.points[0].x:.1f},{PLOT_BOTTOM} Z"'
             f' fill="{TOTAL_COLOR}" fill-opacity="0.18"/>'
         )
+
+    @cached_property
+    def _total_path(self) -> str:
+        """SVG path data of the daily total curve."""
+        return Curve(self.points).path
 
     def _total_series(self) -> list[str]:
         """Return the daily total line and its hover dots."""
         return [
             f'<g aria-label="{TOTAL_LABEL}">',
             (
-                f'<polyline points="{self._track(self.points)}" fill="none"'
+                f'<path d="{self._total_path}" fill="none"'
                 f' stroke="{TOTAL_COLOR}" stroke-width="2"'
                 f' stroke-linecap="round" stroke-linejoin="round"/>'
             ),
@@ -443,6 +446,71 @@ class ActivityChart:
             for index, point in enumerate(self.points)
                 if index % LABEL_EVERY == 0 or index == last
         ]  # fmt: skip
+
+
+class Curve:
+    """Monotone cubic curve through the points of one series.
+
+    Between two points, the curve stays inside the range of their y values.
+    """
+
+    def __init__(self, points: Sequence[Point]) -> None:
+        self._points = points
+
+    @cached_property
+    def path(self) -> str:
+        """SVG path data: one cubic Bezier segment per interval.
+
+        Each control point sits on the tangent of its nearer point, a
+        third of the way across the interval.
+        """
+        commands = [f'M{self._points[0].x:.1f},{self._points[0].y:.1f}']
+        for (left, right), (left_slope, right_slope) in zip(
+            pairwise(self._points), pairwise(self._tangents), strict=True
+        ):
+            third = (right.x - left.x) / 3
+            commands.append(
+                f'C{left.x + third:.1f},{left.y + left_slope * third:.1f}'
+                f' {right.x - third:.1f},{right.y - right_slope * third:.1f}'
+                f' {right.x:.1f},{right.y:.1f}'
+            )
+        return ' '.join(commands)
+
+    @cached_property
+    def _tangents(self) -> tuple[float, ...]:
+        """Slope of the curve at each point.
+
+        An end point takes the slope of its one interval.
+        """
+        return (
+            *self._secants[:1],
+            *(
+                self._tangent(before, after)
+                for before, after in pairwise(self._secants)
+            ),
+            *self._secants[-1:],
+        )
+
+    @cached_property
+    def _secants(self) -> tuple[float, ...]:
+        """Slope of the straight line across each interval."""
+        return tuple(
+            (right.y - left.y) / (right.x - left.x)
+            for left, right in pairwise(self._points)
+        )
+
+    @staticmethod
+    def _tangent(before: float, after: float) -> float:
+        """Return the curve slope at a point between two side slopes.
+
+        The Fritsch-Carlson cap of three times the gentler side keeps both
+        segments monotone.
+        """
+        if before * after <= 0:
+            return 0.0
+        mean = (before + after) / 2
+        limit = 3 * min(abs(before), abs(after))
+        return max(-limit, min(mean, limit))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
