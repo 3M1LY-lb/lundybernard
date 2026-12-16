@@ -110,9 +110,7 @@ class Point(NamedTuple):
 class ContributionCalendar:
     """Daily contribution counts of one GitHub account."""
 
-    def __init__(
-        self, login: str, start: date, end: date, token: str
-    ) -> None:
+    def __init__(self, login: str, start: date, end: date, token: str) -> None:
         self.login = login
         self.start = start
         self.end = end
@@ -272,8 +270,7 @@ class ActivityChart:
     def series_points(self) -> dict[str, tuple[Point, ...]]:
         """Plotted days per contribution type, in draw order."""
         return {
-            label: self._plot(self.series[label])
-            for label in SERIES_STYLE
+            label: self._plot(self.series[label]) for label in SERIES_STYLE
         }
 
     @cached_property
@@ -361,9 +358,7 @@ class ActivityChart:
         elements = []
         for label, (color, dash) in SERIES_STYLE.items():
             points = self.series_points[label]
-            days = '\n'.join(
-                f'{point.day}: {point.count}' for point in points
-            )
+            days = '\n'.join(f'{point.day}: {point.count}' for point in points)
             elements.extend(
                 [
                     f'<g aria-label="{label}">',
@@ -439,7 +434,7 @@ class ActivityChart:
             f' text-anchor="middle">{point.day[5:]}</text>'
             for index, point in enumerate(self.points)
                 if index % LABEL_EVERY == 0 or index == last
-        ]
+        ]  # fmt: skip
 
 
 def main(argv: Sequence[str] | None = None) -> None:

@@ -12,6 +12,8 @@ from tools.activity_graph import (
 )
 
 SRC = 'tools.activity_graph'
+
+
 def _connection(has_next=False, cursor='C1', nodes=()):
     return {
         'pageInfo': {'hasNextPage': has_next, 'endCursor': cursor},
