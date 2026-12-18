@@ -342,6 +342,11 @@ class ActivityChart:
                 f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
                 f' font-family="{FONT}" font-size="15">{TITLE}</text>'
             ),
+            (
+                f'<text x="{WIDTH - PAD_RIGHT}" y="27" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="12"'
+                f' text-anchor="end">{self._subtitle}</text>'
+            ),
             *self._gridlines(),
             self._total_fill(),
             *self._type_series(),
@@ -351,6 +356,11 @@ class ActivityChart:
             '</svg>',
         ]
         return '\n'.join(elements) + '\n'
+
+    @cached_property
+    def _subtitle(self) -> str:
+        """Line beside the title that names every account in LOGINS."""
+        return f'Combined contributions of {" and ".join(LOGINS)}'
 
     def _gridlines(self) -> list[str]:
         """Return the horizontal rules and their y axis labels."""

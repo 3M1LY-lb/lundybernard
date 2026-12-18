@@ -524,6 +524,7 @@ class ActivityChartTests(TestCase):
             Point(880.0, 266.0, '2026-09-02', 0),
         )
         t.ac.points = total
+        t.ac._subtitle = 'subtitle'
         t.ac.series_points = {
             'Commits': commits,
             'Pull requests': (),
@@ -605,6 +606,15 @@ class ActivityChartTests(TestCase):
             t.assertIn('>Total 8</text>', svg)
             t.assertIn('>Pull requests 2</text>', svg)
 
+        with t.subTest('a subtitle at the end of the title line'):
+            svg = t.ac.svg
+            t.assertIn(
+                '<text x="880" y="27" fill="#8b949e"'
+                ' font-family="Segoe UI, Helvetica, Arial, sans-serif"'
+                ' font-size="12" text-anchor="end">subtitle</text>',
+                svg,
+            )
+
         with t.subTest('gridlines carry round counts on the log scale'):
             t.ac.ceiling = 100
             t.ac._ticks = (0, 20, 100)
@@ -630,6 +640,11 @@ class ActivityChartTests(TestCase):
             t.assertIn('>08-06<', svg)
             t.assertIn('>08-07<', svg)
             t.assertNotIn('>08-03<', svg)
+
+    @patch(f'{SRC}.LOGINS', ('alpha', 'beta'))
+    def test__subtitle(t) -> None:
+        ret = t.ac._subtitle
+        t.assertEqual(ret, 'Combined contributions of alpha and beta')
 
     @patch(f'{SRC}.Curve', autospec=True)
     def test__total_path(t, curve: Mock) -> None:
