@@ -8,11 +8,12 @@ environment variable. The module uses the standard library only.
 
 from argparse import ArgumentParser
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
 from functools import cached_property
+from itertools import pairwise
 from json import dumps, loads
-from math import ceil
+from math import log1p
 from os import getenv
 from pathlib import Path
 from typing import NamedTuple
@@ -73,7 +74,7 @@ PAD_LEFT = 44
 PAD_RIGHT = 20
 PAD_TOP = 48
 PAD_BOTTOM = 64
-GRID_LINES = 4
+GRID_LABELS = 8
 LABEL_EVERY = 5
 TITLE = 'Recent Contributions'
 TOTAL_LABEL = 'Total'
@@ -110,9 +111,7 @@ class Point(NamedTuple):
 class ContributionCalendar:
     """Daily contribution counts of one GitHub account."""
 
-    def __init__(
-        self, login: str, start: date, end: date, token: str
-    ) -> None:
+    def __init__(self, login: str, start: date, end: date, token: str) -> None:
         self.login = login
         self.start = start
         self.end = end
@@ -272,8 +271,7 @@ class ActivityChart:
     def series_points(self) -> dict[str, tuple[Point, ...]]:
         """Plotted days per contribution type, in draw order."""
         return {
-            label: self._plot(self.series[label])
-            for label in SERIES_STYLE
+            label: self._plot(self.series[label]) for label in SERIES_STYLE
         }
 
     @cached_property
@@ -288,13 +286,22 @@ class ActivityChart:
     def ceiling(self) -> int:
         """Top of the y axis.
 
-        The value is a multiple of GRID_LINES. The value is never zero.
+        The value is the smallest 1-2-5 step at or above every count.
         """
+        return self._grid_steps[-1]
+
+    @cached_property
+    def _grid_steps(self) -> tuple[int, ...]:
+        """The 1-2-5 steps from one up to the ceiling."""
+        return tuple(_one_two_five(self._largest))
+
+    @cached_property
+    def _largest(self) -> int:
+        """Largest daily count of the total and of every type."""
         counts = list(self.daily_counts.values())
         for days in self.series.values():
             counts.extend(days.values())
-        top = max(counts, default=0)
-        return GRID_LINES * max(1, ceil(top / GRID_LINES))
+        return max(counts, default=0)
 
     @cached_property
     def points(self) -> tuple[Point, ...]:
@@ -308,22 +315,33 @@ class ActivityChart:
         return tuple(
             Point(
                 PAD_LEFT + PLOT_WIDTH * index / span,
-                PLOT_BOTTOM - PLOT_HEIGHT * count / self.ceiling,
+                self._y(count),
                 day,
                 count,
             )
             for index, (day, count) in enumerate(days)
         )
 
+    def _y(self, count: int) -> float:
+        """Return the chart y coordinate of a count on the log scale.
+
+        Zero sits on the baseline, and the ceiling on the top gridline.
+        """
+        return PLOT_BOTTOM - PLOT_HEIGHT * log1p(count) / log1p(self.ceiling)
+
     @cached_property
     def svg(self) -> str:
         """The chart as an SVG document."""
         elements = [
-            f'<svg xmlns="http://www.w3.org/2000/svg"'
-            f' viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}"'
-            f' height="{HEIGHT}" role="img" aria-label="{TITLE}">',
-            f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
-            f' font-family="{FONT}" font-size="15">{TITLE}</text>',
+            (
+                f'<svg xmlns="http://www.w3.org/2000/svg"'
+                f' viewBox="0 0 {WIDTH} {HEIGHT}" width="{WIDTH}"'
+                f' height="{HEIGHT}" role="img" aria-label="{TITLE}">'
+            ),
+            (
+                f'<text x="{PAD_LEFT}" y="27" fill="{MUTED}"'
+                f' font-family="{FONT}" font-size="15">{TITLE}</text>'
+            ),
             *self._gridlines(),
             self._total_fill(),
             *self._type_series(),
@@ -336,10 +354,9 @@ class ActivityChart:
 
     def _gridlines(self) -> list[str]:
         """Return the horizontal rules and their y axis labels."""
-        step = self.ceiling // GRID_LINES
         elements = []
-        for index in range(GRID_LINES + 1):
-            y = PLOT_BOTTOM - PLOT_HEIGHT * index / GRID_LINES
+        for tick in self._ticks:
+            y = self._y(tick)
             elements.append(
                 f'<line x1="{PAD_LEFT}" y1="{y:.1f}"'
                 f' x2="{WIDTH - PAD_RIGHT}" y2="{y:.1f}"'
@@ -348,30 +365,40 @@ class ActivityChart:
             elements.append(
                 f'<text x="{PAD_LEFT - 8}" y="{y + 4:.1f}" fill="{MUTED}"'
                 f' font-family="{FONT}" font-size="11"'
-                f' text-anchor="end">{step * index}</text>'
+                f' text-anchor="end">{tick}</text>'
             )
         return elements
 
-    def _track(self, points: Sequence[Point]) -> str:
-        """Return the polyline coordinates of a series."""
-        return ' '.join(f'{point.x:.1f},{point.y:.1f}' for point in points)
+    @cached_property
+    def _ticks(self) -> tuple[int, ...]:
+        """Counts at the gridlines, from zero up to the ceiling.
+
+        When zero and the 1-2-5 steps give more than GRID_LABELS gridlines,
+        only zero, the powers of ten, and the ceiling keep one, so that the
+        labels do not crowd.
+        """
+        if 1 + len(self._grid_steps) <= GRID_LABELS:
+            return (0, *self._grid_steps)
+        # Every third 1-2-5 step is a power of ten.
+        return (0, *self._grid_steps[:-1:3], self.ceiling)
 
     def _type_series(self) -> list[str]:
         """Return one thin unfilled line per contribution type."""
         elements = []
         for label, (color, dash) in SERIES_STYLE.items():
             points = self.series_points[label]
-            days = '\n'.join(
-                f'{point.day}: {point.count}' for point in points
-            )
+            days = '\n'.join(f'{point.day}: {point.count}' for point in points)
+            path = Curve(points).path
             elements.extend(
                 [
                     f'<g aria-label="{label}">',
                     f'<desc>{days}</desc>',
-                    f'<polyline points="{self._track(points)}" fill="none"'
-                    f' stroke="{color}" stroke-width="1.5"'
-                    f' stroke-dasharray="{dash}" stroke-linecap="round"'
-                    f' stroke-linejoin="round"/>',
+                    (
+                        f'<path d="{path}" fill="none"'
+                        f' stroke="{color}" stroke-width="1.5"'
+                        f' stroke-dasharray="{dash}" stroke-linecap="round"'
+                        f' stroke-linejoin="round"/>'
+                    ),
                     '</g>',
                 ]
             )
@@ -383,19 +410,26 @@ class ActivityChart:
         The chart paints this area before the type lines.
         """
         return (
-            f'<polygon points="{self.points[0].x:.1f},{PLOT_BOTTOM}'
-            f' {self._track(self.points)}'
-            f' {self.points[-1].x:.1f},{PLOT_BOTTOM}"'
+            f'<path d="{self._total_path}'
+            f' L{self.points[-1].x:.1f},{PLOT_BOTTOM}'
+            f' L{self.points[0].x:.1f},{PLOT_BOTTOM} Z"'
             f' fill="{TOTAL_COLOR}" fill-opacity="0.18"/>'
         )
+
+    @cached_property
+    def _total_path(self) -> str:
+        """SVG path data of the daily total curve."""
+        return Curve(self.points).path
 
     def _total_series(self) -> list[str]:
         """Return the daily total line and its hover dots."""
         return [
             f'<g aria-label="{TOTAL_LABEL}">',
-            f'<polyline points="{self._track(self.points)}" fill="none"'
-            f' stroke="{TOTAL_COLOR}" stroke-width="2"'
-            f' stroke-linecap="round" stroke-linejoin="round"/>',
+            (
+                f'<path d="{self._total_path}" fill="none"'
+                f' stroke="{TOTAL_COLOR}" stroke-width="2"'
+                f' stroke-linecap="round" stroke-linejoin="round"/>'
+            ),
             *self._markers(),
             '</g>',
         ]
@@ -439,7 +473,83 @@ class ActivityChart:
             f' text-anchor="middle">{point.day[5:]}</text>'
             for index, point in enumerate(self.points)
                 if index % LABEL_EVERY == 0 or index == last
-        ]
+        ]  # fmt: skip
+
+
+def _one_two_five(top: int) -> Iterator[int]:
+    """Yield 1, 2, 5, 10, 20, and so on, until a step reaches top."""
+    power = 1
+    while True:
+        for step in (power, 2 * power, 5 * power):
+            yield step
+            if step >= top:
+                return
+        power *= 10
+
+
+class Curve:
+    """Monotone cubic curve through the points of one series.
+
+    Between two points, the curve stays inside the range of their y values.
+    """
+
+    def __init__(self, points: Sequence[Point]) -> None:
+        self._points = points
+
+    @cached_property
+    def path(self) -> str:
+        """SVG path data: one cubic Bezier segment per interval.
+
+        Each control point sits on the tangent of its nearer point, a
+        third of the way across the interval.
+        """
+        commands = [f'M{self._points[0].x:.1f},{self._points[0].y:.1f}']
+        for (left, right), (left_slope, right_slope) in zip(
+            pairwise(self._points), pairwise(self._tangents), strict=True
+        ):
+            third = (right.x - left.x) / 3
+            commands.append(
+                f'C{left.x + third:.1f},{left.y + left_slope * third:.1f}'
+                f' {right.x - third:.1f},{right.y - right_slope * third:.1f}'
+                f' {right.x:.1f},{right.y:.1f}'
+            )
+        return ' '.join(commands)
+
+    @cached_property
+    def _tangents(self) -> tuple[float, ...]:
+        """Slope of the curve at each point.
+
+        An end point takes the slope of its one interval.
+        """
+        return (
+            *self._secants[:1],
+            *(
+                self._tangent(before, after)
+                for before, after in pairwise(self._secants)
+            ),
+            *self._secants[-1:],
+        )
+
+    @cached_property
+    def _secants(self) -> tuple[float, ...]:
+        """Slope of the straight line across each interval."""
+        return tuple(
+            (right.y - left.y) / (right.x - left.x)
+            for left, right in pairwise(self._points)
+        )
+
+    @staticmethod
+    def _tangent(before: float, after: float) -> float:
+        """Return the curve slope at a point between two side slopes.
+
+        The Fritsch-Carlson cap of three times the gentler side keeps both
+        segments monotone.
+        """
+        if before * after <= 0:
+            return 0.0
+        mean = (before + after) / 2
+        limit = 3 * min(abs(before), abs(after))
+        return max(-limit, min(mean, limit))
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -452,7 +562,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    end = datetime.now(timezone.utc).date() - timedelta(days=1)
+    end = datetime.now(UTC).date() - timedelta(days=1)
     history = ContributionHistory(
         LOGINS,
         end - timedelta(days=WINDOW_DAYS - 1),

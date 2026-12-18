@@ -1,17 +1,21 @@
 from datetime import date
 from json import dumps, loads
 from unittest import TestCase
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, call, patch, sentinel
 
 from tools.activity_graph import (
     ActivityChart,
     ContributionCalendar,
     ContributionHistory,
+    Curve,
     Point,
+    _one_two_five,
     main,
 )
 
 SRC = 'tools.activity_graph'
+
+
 def _connection(has_next=False, cursor='C1', nodes=()):
     return {
         'pageInfo': {'hasNextPage': has_next, 'endCursor': cursor},
@@ -35,6 +39,13 @@ SERIES = {
     'Reviews': {'2026-08-31': 1, '2026-09-01': 0, '2026-09-02': 0},
     'Issues': {'2026-08-31': 0, '2026-09-01': 0, '2026-09-02': 0},
 }
+
+
+def _rounded(points):
+    return [
+        Point(point.x, round(point.y, 2), point.day, point.count)
+        for point in points
+    ]
 
 
 class MainTests(TestCase):
@@ -355,7 +366,7 @@ class ContributionCalendarTests(TestCase):
             with t.assertRaisesRegex(
                 RuntimeError, 'more commits than one page'
             ):
-                t.cc.series
+                _ = t.cc.series
 
 
 class ActivityChartTests(TestCase):
@@ -368,50 +379,125 @@ class ActivityChartTests(TestCase):
         )
 
     def test_ceiling(t) -> None:
-        with t.subTest('rounds up to a multiple of the gridline count'):
-            t.assertEqual(t.ac.ceiling, 8)
+        t.ac._grid_steps = (1, 2, 5)
+        ret = t.ac.ceiling
+        t.assertEqual(ret, 5)
 
-        with t.subTest('an exact multiple stands'):
-            t.ac = ActivityChart({'2026-08-31': 44}, SERIES)
+    @patch(f'{SRC}._one_two_five', autospec=True)
+    def test__grid_steps(t, one_two_five: Mock) -> None:
+        t.ac._largest = 6
+        one_two_five.return_value = iter((1, 2))
 
-            t.assertEqual(t.ac.ceiling, 44)
+        ret = t.ac._grid_steps
 
-        with t.subTest('no contributions'):
-            t.ac = ActivityChart({'2026-08-31': 0}, SERIES)
+        t.assertEqual(ret, (1, 2))
+        one_two_five.assert_called_once_with(6)
 
-            t.assertEqual(t.ac.ceiling, 4)
+    def test__largest(t) -> None:
+        with t.subTest('the daily total'):
+            ret = t.ac._largest
+            t.assertEqual(ret, 6)
 
         with t.subTest('a type above the daily total'):
-            t.ac = ActivityChart(
-                {'2026-08-31': 2},
-                {'Commits': {'2026-08-31': 9}},
-            )
+            t.ac.daily_counts = {'2026-08-31': 2}
+            t.ac.series = {'Commits': {'2026-08-31': 9}}
+            t.ac.__dict__.pop('_largest', None)
 
-            t.assertEqual(t.ac.ceiling, 12)
+            ret = t.ac._largest
+
+            t.assertEqual(ret, 9)
+
+        with t.subTest('no days'):
+            t.ac.daily_counts = {}
+            t.ac.series = {}
+            t.ac.__dict__.pop('_largest', None)
+
+            ret = t.ac._largest
+
+            t.assertEqual(ret, 0)
 
     def test_points(t) -> None:
+        t.ac.ceiling = 10
+
+        ret = t.ac.points
+
         t.assertEqual(
-            t.ac.points,
-            (
-                Point(44.0, 102.5, '2026-08-31', 6),
-                Point(462.0, 211.5, '2026-09-01', 2),
+            _rounded(ret),
+            [
+                Point(44.0, 89.09, '2026-08-31', 6),
+                Point(462.0, 166.12, '2026-09-01', 2),
                 Point(880.0, 266.0, '2026-09-02', 0),
-            ),
+            ],
         )
 
+    def test__y(t) -> None:
+        t.ac.ceiling = 10
+
+        with t.subTest('zero on the baseline'):
+            ret = t.ac._y(0)
+            t.assertEqual(ret, 266.0)
+
+        with t.subTest('the ceiling at the top'):
+            ret = t.ac._y(10)
+            t.assertEqual(ret, 48.0)
+
+        with t.subTest('a count between on the log scale'):
+            ret = t.ac._y(1)
+            t.assertAlmostEqual(ret, 202.98, places=2)
+
     def test_series_points(t) -> None:
+        t.ac.ceiling = 10
+
+        ret = t.ac.series_points
+
         t.assertEqual(
-            tuple(t.ac.series_points),
+            tuple(ret),
             ('Commits', 'Pull requests', 'Reviews', 'Issues'),
         )
         t.assertEqual(
-            t.ac.series_points['Commits'],
-            (
-                Point(44.0, 157.0, '2026-08-31', 4),
-                Point(462.0, 238.75, '2026-09-01', 1),
+            _rounded(ret['Commits']),
+            [
+                Point(44.0, 119.68, '2026-08-31', 4),
+                Point(462.0, 202.98, '2026-09-01', 1),
                 Point(880.0, 266.0, '2026-09-02', 0),
-            ),
+            ],
         )
+
+    def test__ticks(t) -> None:
+        with t.subTest('every 1-2-5 step up to the ceiling'):
+            t.ac._grid_steps = (1, 2, 5, 10)
+            t.ac.ceiling = 10
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 2, 5, 10))
+
+        with t.subTest('eight labels at most'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100)
+            t.ac.ceiling = 100
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 2, 5, 10, 20, 50, 100))
+
+        with t.subTest('powers of ten and the ceiling past eight labels'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100, 200)
+            t.ac.ceiling = 200
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 10, 100, 200))
+
+        with t.subTest('a power of ten as the ceiling'):
+            t.ac._grid_steps = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000)
+            t.ac.ceiling = 1000
+            t.ac.__dict__.pop('_ticks', None)
+
+            ret = t.ac._ticks
+
+            t.assertEqual(ret, (0, 1, 10, 100, 1000))
 
     def test_legend(t) -> None:
         t.assertEqual(
@@ -425,7 +511,34 @@ class ActivityChartTests(TestCase):
             ),
         )
 
-    def test_svg(t) -> None:
+    @patch(f'{SRC}.Curve', autospec=True)
+    def test_svg(t, curve: Mock) -> None:
+        total = (
+            Point(44.0, 100.0, '2026-08-31', 6),
+            Point(462.0, 200.0, '2026-09-01', 2),
+            Point(880.0, 266.0, '2026-09-02', 0),
+        )
+        commits = (
+            Point(44.0, 150.0, '2026-08-31', 4),
+            Point(462.0, 250.0, '2026-09-01', 1),
+            Point(880.0, 266.0, '2026-09-02', 0),
+        )
+        t.ac.points = total
+        t.ac.series_points = {
+            'Commits': commits,
+            'Pull requests': (),
+            'Reviews': (),
+            'Issues': (),
+        }
+        curve.side_effect = [
+            Mock(spec=Curve, path='total path'),
+            Mock(spec=Curve, path='Commits path'),
+            Mock(spec=Curve, path='Pull requests path'),
+            Mock(spec=Curve, path='Reviews path'),
+            Mock(spec=Curve, path='Issues path'),
+        ]
+        calls = [call(total), call(commits), call(()), call(()), call(())]
+
         with t.subTest('document'):
             svg = t.ac.svg
 
@@ -434,7 +547,12 @@ class ActivityChartTests(TestCase):
             t.assertIn('viewBox="0 0 900 330"', svg)
             t.assertIn('>Recent Contributions<', svg)
             t.assertIn('#26a641', svg)
-            t.assertIn('points="44.0,102.5 462.0,211.5 880.0,266.0"', svg)
+            t.assertEqual(curve.call_args_list, calls)
+            t.assertIn(
+                '<path d="total path" fill="none"'
+                ' stroke="#26a641" stroke-width="2"',
+                svg,
+            )
             t.assertIn('<title>2026-08-31: 6</title>', svg)
             t.assertIn('<title>2026-09-02: 0</title>', svg)
             t.assertIn('>08-31<', svg)
@@ -446,12 +564,18 @@ class ActivityChartTests(TestCase):
 
             t.assertIn('<g aria-label="Total">', svg)
             for name in ('Commits', 'Pull requests', 'Reviews', 'Issues'):
-                t.assertIn(f'<g aria-label="{name}">', svg)
+                start = svg.index(f'<g aria-label="{name}">')
+                group = svg[start : svg.index('</g>', start)]
+                t.assertIn(f'<path d="{name} path" fill="none"', group)
             t.assertIn(
                 '<desc>2026-08-31: 4\n2026-09-01: 1\n2026-09-02: 0</desc>',
                 svg,
             )
-            t.assertIn('#2a78d6', svg)
+            t.assertIn(
+                '<path d="Commits path" fill="none"'
+                ' stroke="#2a78d6" stroke-width="1.5"',
+                svg,
+            )
             t.assertIn('stroke-dasharray="5 3"', svg)
             t.assertLess(
                 svg.index('aria-label="Commits"'),
@@ -461,8 +585,12 @@ class ActivityChartTests(TestCase):
         with t.subTest('the total fill sits under the type lines'):
             svg = t.ac.svg
 
+            t.assertIn(
+                '<path d="total path L880.0,266 L44.0,266 Z" fill="#26a641"',
+                svg,
+            )
             t.assertLess(
-                svg.index('<polygon'),
+                svg.index('fill-opacity'),
                 svg.index('aria-label="Commits"'),
             )
             t.assertLess(
@@ -477,15 +605,22 @@ class ActivityChartTests(TestCase):
             t.assertIn('>Total 8</text>', svg)
             t.assertIn('>Pull requests 2</text>', svg)
 
-        with t.subTest('gridlines carry integer labels'):
+        with t.subTest('gridlines carry round counts on the log scale'):
+            t.ac.ceiling = 100
+            t.ac._ticks = (0, 20, 100)
+            t.ac.__dict__.pop('svg', None)
+            curve.side_effect = None
+
             svg = t.ac.svg
 
             t.assertIn('<line x1="44" y1="266.0" x2="880" y2="266.0"', svg)
-            t.assertIn('>0</text>', svg)
-            t.assertIn('>6</text>', svg)
-            t.assertIn('>8</text>', svg)
+            t.assertIn('<line x1="44" y1="122.2" x2="880" y2="122.2"', svg)
+            t.assertIn('<line x1="44" y1="48.0" x2="880" y2="48.0"', svg)
+            for label in ('0', '20', '100'):
+                t.assertIn(f'>{label}</text>', svg)
 
         with t.subTest('one day label in five'):
+            curve.side_effect = None
             days = {f'2026-08-0{day}': 0 for day in range(1, 8)}
             t.ac = ActivityChart(days, {name: days for name in SERIES})
 
@@ -495,3 +630,108 @@ class ActivityChartTests(TestCase):
             t.assertIn('>08-06<', svg)
             t.assertIn('>08-07<', svg)
             t.assertNotIn('>08-03<', svg)
+
+    @patch(f'{SRC}.Curve', autospec=True)
+    def test__total_path(t, curve: Mock) -> None:
+        t.ac.points = sentinel.points
+        curve.return_value.path = 'total path'
+
+        ret = t.ac._total_path
+
+        t.assertEqual(ret, 'total path')
+        curve.assert_called_once_with(sentinel.points)
+
+
+class CurveTests(TestCase):
+    """Unit tests for tools.activity_graph.Curve."""
+
+    def setUp(t) -> None:  # pylint: disable=arguments-renamed
+        t.curve = Curve(
+            (
+                Point(0.0, 90.0, 'first', 1),
+                Point(30.0, 60.0, 'peak', 2),
+                Point(60.0, 90.0, 'last', 1),
+            )
+        )
+
+    def test_path(t) -> None:
+        with t.subTest('a cubic segment per interval'):
+            t.curve._tangents = (-1.0, 0.0, 1.0)
+
+            ret = t.curve.path
+
+            t.assertEqual(
+                ret,
+                'M0.0,90.0 C10.0,80.0 20.0,60.0 30.0,60.0'
+                ' C40.0,60.0 50.0,80.0 60.0,90.0',
+            )
+
+        with t.subTest('one point'):
+            t.curve._points = (Point(0.0, 90.0, 'only', 1),)
+            t.curve._tangents = ()
+            t.curve.__dict__.pop('path', None)
+
+            ret = t.curve.path
+
+            t.assertEqual(ret, 'M0.0,90.0')
+
+    def test__tangents(t) -> None:
+        with t.subTest('one per point'):
+            t.curve._secants = (-2.0, 1.0, 4.0)
+
+            ret = t.curve._tangents
+
+            t.assertEqual(ret, (-2.0, 0.0, 2.5, 4.0))
+
+        with t.subTest('one point'):
+            t.curve._secants = ()
+            t.curve.__dict__.pop('_tangents', None)
+
+            ret = t.curve._tangents
+
+            t.assertEqual(ret, ())
+
+    def test__secants(t) -> None:
+        ret = t.curve._secants
+        t.assertEqual(ret, (-1.0, 1.0))
+
+    def test__tangent(t) -> None:
+        with t.subTest('level at a turn'):
+            ret = t.curve._tangent(-1.0, 1.0)
+            t.assertEqual(ret, 0.0)
+
+        with t.subTest('level beside a flat side'):
+            ret = t.curve._tangent(2.0, 0.0)
+            t.assertEqual(ret, 0.0)
+
+        with t.subTest('the mean of the side slopes'):
+            ret = t.curve._tangent(1.0, 2.0)
+            t.assertEqual(ret, 1.5)
+
+        with t.subTest('three times the gentler side at most'):
+            ret = t.curve._tangent(1.0, 11.0)
+            t.assertEqual(ret, 3.0)
+
+        with t.subTest('a falling run keeps its sign'):
+            ret = t.curve._tangent(-11.0, -1.0)
+            t.assertEqual(ret, -3.0)
+
+
+class OneTwoFiveTests(TestCase):
+    """Unit tests for tools.activity_graph._one_two_five."""
+
+    def test_rounds_up_to_a_step(t) -> None:
+        ret = tuple(_one_two_five(6))
+        t.assertEqual(ret, (1, 2, 5, 10))
+
+    def test_stops_at_a_step(t) -> None:
+        ret = tuple(_one_two_five(50))
+        t.assertEqual(ret, (1, 2, 5, 10, 20, 50))
+
+    def test_crosses_a_power_of_ten(t) -> None:
+        ret = tuple(_one_two_five(101))
+        t.assertEqual(ret, (1, 2, 5, 10, 20, 50, 100, 200))
+
+    def test_one_step_for_zero(t) -> None:
+        ret = tuple(_one_two_five(0))
+        t.assertEqual(ret, (1,))
