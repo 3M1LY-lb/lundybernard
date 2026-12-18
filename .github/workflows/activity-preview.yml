@@ -1,0 +1,129 @@
+name: Activity preview
+
+on:
+  pull_request:
+    paths:
+      - 'tools/**'
+      - '.github/workflows/activity-preview.yml'
+
+permissions: {}
+
+concurrency:
+  group: activity-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # This job runs the code of the pull request, so its token stays read-only.
+  render:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      # With archive: false, the artifact takes the name of its file. The run
+      # attempt keeps the name of each "Re-run all jobs" attempt unique.
+      artifact_name: activity-${{ github.run_attempt }}.svg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Render the activity graph
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/activity_graph.py --out "activity-${GITHUB_RUN_ATTEMPT}.svg"
+
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: activity-${{ github.run_attempt }}.svg
+          archive: false
+          if-no-files-found: error
+
+      - name: Link the preview in the job summary
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: echo "[Activity graph preview](${ARTIFACT_URL})" >> "$GITHUB_STEP_SUMMARY"
+
+  # This job holds a write token, so it does not run code from the pull
+  # request. It receives the rendered file and nothing else. A pull request
+  # from a fork gets a read-only token, so the job does not run for it.
+  publish:
+    needs: render
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.render.outputs.artifact_name }}
+          path: preview
+          skip-decompress: true
+
+      - name: Store the preview on the previews branch
+        id: store
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BRANCH: activity-previews
+        run: |
+          url="https://github.com/${REPOSITORY}.git"
+          gh auth setup-git
+          # ls-remote exits 2 only when the branch does not exist.
+          status=0
+          git ls-remote --exit-code "$url" "refs/heads/${BRANCH}" > /dev/null || status=$?
+          if [ "$status" -eq 0 ]; then
+            git clone --quiet --depth=1 --branch="$BRANCH" "$url" previews
+          elif [ "$status" -eq 2 ]; then
+            git init --quiet --initial-branch="$BRANCH" previews
+          else
+            exit "$status"
+          fi
+          # A symlink on the previews branch would redirect the writes below.
+          if [ -L "previews/pr-${PR_NUMBER}" ] || [ -L "previews/pr-${PR_NUMBER}/activity.svg" ]; then
+            exit 1
+          fi
+          mkdir -p "previews/pr-${PR_NUMBER}"
+          # The download holds one file, which the artifact service names.
+          cp preview/* "previews/pr-${PR_NUMBER}/activity.svg"
+          cd previews
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add "pr-${PR_NUMBER}/activity.svg"
+          if ! git diff --cached --quiet; then
+            git commit --quiet --message="Store the activity preview of pull request ${PR_NUMBER}"
+            git push --quiet "$url" "HEAD:refs/heads/${BRANCH}"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Post the preview comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          STORED_SHA: ${{ steps.store.outputs.sha }}
+        run: |
+          marker='<!-- activity-preview -->'
+          body="${marker}
+          ### Activity graph preview
+
+          Rendered from this pull request:
+
+          ![Activity graph of this pull request](https://raw.githubusercontent.com/${REPOSITORY}/${STORED_SHA}/pr-${PR_NUMBER}/activity.svg)
+
+          Live on GitHub Pages:
+
+          ![Live activity graph](https://${OWNER}.github.io/${REPO_NAME}/activity.svg)"
+          filter=".[] | select(.user.login == \"github-actions[bot]\")
+            | select(.body | startswith(\"${marker}\")) | .id"
+          ids=$(gh api --paginate "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" --jq "$filter")
+          comment_id=${ids%%$'\n'*}
+          if [ -n "$comment_id" ]; then
+            gh api --method PATCH "repos/${REPOSITORY}/issues/comments/${comment_id}" -f body="$body" > /dev/null
+          else
+            gh api --method POST "repos/${REPOSITORY}/issues/${PR_NUMBER}/comments" -f body="$body" > /dev/null
+          fi
